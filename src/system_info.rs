@@ -108,6 +108,16 @@ pub struct GpuInfo {
 
 impl GpuInfo {
     pub async fn get_gpu_info() -> Option<Self> {
+        // no nvidia-smi on macOS
+        #[cfg(target_os = "macos")]
+        return macos_gpu_info().await;
+
+        #[cfg(not(target_os = "macos"))]
+        return nvidia_gpu_info().await;
+    }
+
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    async fn nvidia_gpu_info() -> Option<Self> {
         // TODO: AMD support
         let Ok(mut cmd) = tokio::process::Command::new("nvidia-smi")
             .arg("-q")
@@ -148,4 +158,63 @@ impl GpuInfo {
             Err(_) => None,
         }
     }
+}
+
+// GPU counters the driver exposes: IOAccelerator -> PerformanceStatistics.
+#[cfg(target_os = "macos")]
+async fn macos_gpu_info() -> Option<GpuInfo> {
+    const MIB: u64 = 1024 * 1024;
+
+    let output = tokio::process::Command::new("/usr/sbin/ioreg")
+        .args(["-r", "-c", "IOAccelerator", "-d", "1", "-w", "0"])
+        .output()
+        .await
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut busiest: Option<GpuInfo> = None;
+
+    for line in text
+        .lines()
+        .filter(|line| line.contains("\"PerformanceStatistics\""))
+    {
+        let (Some(usage), Some(used), Some(total)) = (
+            ioreg_stat(line, "Device Utilization %"),
+            ioreg_stat(line, "In use system memory"),
+            // Apple GPUs share RAM, so this pool is the closest thing to VRAM
+            ioreg_stat(line, "Alloc system memory"),
+        ) else {
+            continue;
+        };
+        if total == 0 {
+            continue;
+        }
+
+        let gpu = GpuInfo {
+            gpu_usage: usage.min(100),
+            vram_max: total / MIB,
+            vram_used: (used / MIB).min(total / MIB),
+        };
+        if busiest
+            .as_ref()
+            .map_or(true, |best| best.gpu_usage < gpu.gpu_usage)
+        {
+            busiest = Some(gpu);
+        }
+    }
+
+    busiest
+}
+
+// reads "key"=value from an ioreg line
+#[cfg(target_os = "macos")]
+fn ioreg_stat(line: &str, key: &str) -> Option<u64> {
+    // trailing quote so "In use system memory (driver)" doesn't match
+    let pattern = format!("\"{key}\"=");
+    let rest = &line[line.find(&pattern)? + pattern.len()..];
+    let end = rest.find(|character| character == ',' || character == '}')?;
+    rest[..end].trim().parse().ok()
 }
